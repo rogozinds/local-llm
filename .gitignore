@@ -7,6 +7,7 @@ infra/tofu/terraform.tfvars
 infra/tofu/*.tfvars.json
 infra/tofu/tfplan
 
-# Local environment secrets
+# Local environment secrets & model cache
 .env
 *.pem
+data/

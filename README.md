@@ -1,6 +1,8 @@
-# Local-First Qwen4 Inference on AWS + Pi CLI
+# Self-Hosted Qwen4 Inference + Pi CLI (Local or AWS Cloud)
 
-On-demand AWS EC2 GPU inference for **Qwen4 (`unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS`)** via **`llama.cpp` (`llama-server`)** in Docker, provisioned with **OpenTofu**, accessed over a zero-open-port **AWS SSM tunnel** on `http://127.0.0.1:6969`, and driven locally by the **[Pi coding agent](https://pi.dev)** (`pi`) or any OpenAI-compatible client.
+Run **Qwen4 (`unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS`)** with **`llama.cpp` (`llama-server`)** and the **[Pi coding agent](https://pi.dev)** (`pi`) — either **directly on your own GPU machine** or on an **on-demand AWS EC2 GPU instance** provisioned with OpenTofu.
+
+Both setups expose the exact same local OpenAI-compatible endpoint at **`http://127.0.0.1:6969/v1`** (plus `llama-server`'s built-in web UI at `http://127.0.0.1:6969`), so your local `pi` configuration works identically with either.
 
 For architecture diagrams, GPU instance comparisons, and cost estimates, see [`docs/setup.md`](./docs/setup.md).
 
@@ -13,6 +15,10 @@ For architecture diagrams, GPU instance comparisons, and cost estimates, see [`d
 ├── docs/
 │   └── setup.md                          # Architecture, pricing, and design notes
 └── infra/
+    ├── docker/
+    │   ├── docker-compose.yml            # Local/standalone llama-server (CUDA) + optional open-webui profile
+    │   ├── llama-server/Dockerfile       # Optional custom CUDA build from ggml-org/llama.cpp source
+    │   └── pi-client/Dockerfile          # Optional containerized Pi CLI + pi-llama-cpp
     ├── tofu/                             # OpenTofu AWS IaC (EC2 g6.2xlarge, persistent EBS, SSM IAM, 0-inbound SG)
     │   ├── main.tf
     │   ├── variables.tf
@@ -20,19 +26,62 @@ For architecture diagrams, GPU instance comparisons, and cost estimates, see [`d
     │   ├── versions.tf
     │   ├── user_data.sh.tftpl            # First-boot bootstrap: /data EBS mount, Docker Compose, idle watchdog
     │   └── terraform.tfvars.example
-    ├── docker/
-    │   ├── docker-compose.yml            # Standalone llama-server (CUDA) + optional open-webui profile
-    │   ├── llama-server/Dockerfile       # Optional custom CUDA build from ggml-org/llama.cpp source
-    │   └── pi-client/Dockerfile          # Optional containerized Pi CLI + pi-llama-cpp
     └── scripts/
-        └── qwen-ctl.sh                   # Lifecycle helper: up, start, stop, status, tunnel, shell, logs
+        └── qwen-ctl.sh                   # AWS lifecycle helper: up, start, stop, status, tunnel, shell, logs
 ```
 
 ---
 
-## Prerequisites
+## Local Setup (Own Machine)
 
-1. **AWS EC2 GPU Quota:** Request/verify at least **8 vCPUs** for *Running On-Demand G and VT instances* (`L-DB2E81BA`) in your target region:
+Best if you already have a dedicated machine with a **24 GB+ VRAM NVIDIA GPU** and **32–64 GB RAM** (the ~20B Engram lookup table is offloaded to host RAM while the MoE backbone + 128K `q8_0` KV cache run on GPU).
+
+### Prerequisites
+- Linux (or WSL2) with [Docker](https://docs.docker.com/engine/install/) + Docker Compose plugin + [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
+- ~40 GB free disk space for the cached GGUF model weights
+
+### Start `llama-server` Locally (Docker)
+```bash
+mkdir -p ./data/models ./data/hf-cache ./data/open-webui
+
+cd infra/docker
+DATA_DIR="$(pwd)/../../data" docker compose up -d
+```
+
+Watch the first-run model download (~32 GB) and verify health:
+```bash
+docker compose logs -f llama-server
+
+# Once loaded (in another terminal):
+curl -s http://127.0.0.1:6969/health
+curl -s http://127.0.0.1:6969/v1/models
+```
+
+Optional local commands:
+```bash
+# Start with optional Open WebUI (http://127.0.0.1:3000):
+DATA_DIR="$(pwd)/../../data" docker compose --profile webui up -d
+
+# Stop local stack:
+docker compose down
+
+# Build custom llama-server CUDA image from latest ggml-org/llama.cpp source:
+docker build -t qwen4-llama-server:cuda infra/docker/llama-server
+# Optional build args: --build-arg LLAMA_CPP_REF=master --build-arg CUDA_ARCHITECTURES="86;89;90"
+```
+
+> **Apple Silicon (64 GB+ unified memory) note:** Instead of the CUDA container, install `llama.cpp` natively (`brew install llama.cpp`) and run `llama-server` with the same flags from [`infra/docker/docker-compose.yml`](./infra/docker/docker-compose.yml) on `--host 127.0.0.1 --port 6969` (omitting `-ot per_layer_token_embd=CPU` since unified memory is shared).
+
+Once `http://127.0.0.1:6969/health` returns `{"status":"ok"}`, jump to **[Configure & Run Pi CLI](#configure--run-pi-cli-local--cloud)**.
+
+---
+
+## Cloud Setup (On-Demand AWS EC2 GPU)
+
+Use this if you don't have a 24 GB GPU locally. Provisions a `g6.2xlarge` (1× NVIDIA L4 24 GB VRAM, 32 GiB RAM) with a persistent 100 GiB `/data` EBS volume, **zero open inbound ports** (accessed over an encrypted AWS SSM port-forward tunnel), and a 45-minute idle auto-shutdown watchdog.
+
+### Prerequisites
+1. **AWS EC2 GPU Quota:** Verify/request at least **8 vCPUs** for *Running On-Demand G and VT instances* (`L-DB2E81BA`) in your target region:
    ```bash
    aws service-quotas get-service-quota \
      --region eu-central-1 \
@@ -42,16 +91,8 @@ For architecture diagrams, GPU instance comparisons, and cost estimates, see [`d
 2. **Local CLI tools:**
    - [OpenTofu](https://opentofu.org/) (`tofu >= 1.6`)
    - [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) + [Session Manager Plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)
-   - [Pi CLI](https://pi.dev):
-     ```bash
-     curl -fsSL https://pi.dev/install.sh | sh
-     pi install npm:pi-llama-cpp
-     ```
 
----
-
-## 1. Provision AWS Infrastructure (OpenTofu)
-
+### 1. Provision with OpenTofu
 ```bash
 cd infra/tofu
 cp terraform.tfvars.example terraform.tfvars
@@ -70,11 +111,41 @@ tofu -chdir=infra/tofu destroy      # Tear down all AWS resources (including the
 
 > **First boot:** `user_data` formats and mounts the 100 GiB `/data` EBS volume, starts `qwen4-llama-server` via Docker Compose, enables the 45-minute idle auto-shutdown watchdog, and downloads ~32 GB of GGUF weights (~3–5 min). Subsequent starts load from `/data/models` in ~20–40 seconds.
 
+### 2. Start & Open the SSM Tunnel
+```bash
+# Terminal 1: start EC2 (if stopped), wait for SSM, forward 127.0.0.1:6969 -> EC2:8080
+./infra/scripts/qwen-ctl.sh up
+
+# Terminal 2: verify health & model
+curl -s http://127.0.0.1:6969/health
+curl -s http://127.0.0.1:6969/v1/models
+```
+
+All `qwen-ctl.sh` lifecycle commands:
+```bash
+./infra/scripts/qwen-ctl.sh up      # Start instance + open SSM port-forward tunnel
+./infra/scripts/qwen-ctl.sh start   # Start instance only
+./infra/scripts/qwen-ctl.sh tunnel  # Open SSM port-forward tunnel (127.0.0.1:6969 -> EC2:8080)
+./infra/scripts/qwen-ctl.sh status  # Show EC2 state and local tunnel health
+./infra/scripts/qwen-ctl.sh logs    # Tail qwen4-llama-server Docker logs via SSM
+./infra/scripts/qwen-ctl.sh shell   # Open interactive SSM shell on EC2
+./infra/scripts/qwen-ctl.sh stop    # Stop EC2 ($0/hr compute; EBS persists)
+```
+
 ---
 
-## 2. Configure Pi CLI (`qwen4-35b` as Default)
+## Configure & Run Pi CLI (Local & Cloud)
 
-Configure `~/.pi/agent/models.json` and `~/.pi/agent/settings.json` once so `pi` connects to the tunnel on port `6969` and uses a Qwen4-supported thinking level (`low`, `high`, or `xhigh` — Qwen4's chat template rejects `medium`):
+Both the Local Setup and Cloud Setup expose `http://127.0.0.1:6969/v1`, so this step is identical for either.
+
+### 1. Install Pi CLI
+```bash
+curl -fsSL https://pi.dev/install.sh | sh
+pi install npm:pi-llama-cpp
+```
+
+### 2. Set `qwen4-35b` as the Default Model
+Configure `~/.pi/agent/models.json` and `~/.pi/agent/settings.json` once so `pi` points at port `6969` and uses a Qwen4-supported thinking level (`low`, `high`, or `xhigh` — Qwen4's chat template rejects `medium`):
 
 ```bash
 mkdir -p ~/.pi/agent
@@ -89,7 +160,7 @@ cat > ~/.pi/agent/models.json <<'EOF'
       "models": [
         {
           "id": "qwen4-35b",
-          "name": "Qwen4 35B-A3B (AWS L4)",
+          "name": "Qwen4 35B-A3B",
           "reasoning": true,
           "contextWindow": 131072,
           "maxTokens": 16384
@@ -112,7 +183,7 @@ cat > ~/.pi/agent/settings.json <<'EOF'
     "servers": [
       {
         "url": "http://127.0.0.1:6969",
-        "name": "AWS L4 Qwen4"
+        "name": "Local Qwen4"
       }
     ],
     "serverTimeout": 5000
@@ -121,64 +192,21 @@ cat > ~/.pi/agent/settings.json <<'EOF'
 EOF
 ```
 
----
-
-## 3. Daily Usage (`qwen-ctl.sh` + Pi)
-
+### 3. Run Pi in Any Local Project
 ```bash
-# Terminal 1: start EC2 (if stopped), wait for SSM, forward 127.0.0.1:6969 -> EC2:8080
-./infra/scripts/qwen-ctl.sh up
-
-# Terminal 2: verify health & model
-curl -s http://127.0.0.1:6969/health
-curl -s http://127.0.0.1:6969/v1/models
-
-# Run Pi inside any local project directory
 cd ~/src/your-project
+
+# Normal interactive coding mode:
 pi
 
-# Or open the built-in browser chat UI at:
+# Strict read-only mode (great for code reviews/audits — disables write, edit, bash):
+pi --tools read,grep,find,ls
+
+# Or open llama-server's built-in browser chat UI at:
 #   http://127.0.0.1:6969
 ```
 
-All `qwen-ctl.sh` lifecycle commands:
-```bash
-./infra/scripts/qwen-ctl.sh up      # Start instance + open SSM port-forward tunnel
-./infra/scripts/qwen-ctl.sh start   # Start instance only
-./infra/scripts/qwen-ctl.sh tunnel  # Open SSM port-forward tunnel (127.0.0.1:6969 -> EC2:8080)
-./infra/scripts/qwen-ctl.sh status  # Show EC2 state and local tunnel health
-./infra/scripts/qwen-ctl.sh logs    # Tail qwen4-llama-server Docker logs via SSM
-./infra/scripts/qwen-ctl.sh shell   # Open interactive SSM shell on EC2
-./infra/scripts/qwen-ctl.sh stop    # Stop EC2 ($0/hr compute; EBS persists)
-```
-
----
-
-## 4. Docker Commands (Standalone / Custom Builds)
-
-### Run `llama-server` on Any Local Linux GPU Host (NVIDIA Container Toolkit)
-```bash
-cd infra/docker
-DATA_DIR=/data docker compose up -d
-
-# With optional Open WebUI (127.0.0.1:3000):
-DATA_DIR=/data docker compose --profile webui up -d
-
-# Logs / stop:
-docker compose logs -f llama-server
-docker compose down
-```
-
-### Build Custom `llama-server` CUDA Image From Source
-Use if you need a newer `ggml-org/llama.cpp` commit than `ghcr.io/ggml-org/llama.cpp:server-cuda`:
-```bash
-docker build -t qwen4-llama-server:cuda infra/docker/llama-server
-# Optional build args:
-#   --build-arg LLAMA_CPP_REF=master
-#   --build-arg CUDA_ARCHITECTURES="86;89;90"
-```
-
-### Build & Run Containerized Pi Client (Optional)
+*(Optional) Run Pi inside a container instead of installing it on your host:*
 ```bash
 docker build -t qwen4-pi-client infra/docker/pi-client
 

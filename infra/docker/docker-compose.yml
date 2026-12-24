@@ -2,7 +2,7 @@
 # Used on the AWS EC2 GPU host (or any local Linux machine with NVIDIA Container Toolkit).
 #
 # Usage:
-#   docker compose up -d                 # Start llama-server only (127.0.0.1:8080)
+#   docker compose up -d                 # Start llama-server only (127.0.0.1:6969)
 #   docker compose --profile webui up -d # Also start optional Open WebUI (127.0.0.1:3000)
 
 services:
@@ -16,7 +16,7 @@ services:
     container_name: qwen4-llama-server
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${HOST_PORT:-6969}:8080"
     environment:
       - HF_HOME=/cache/hf
       - LLAMA_CACHE=/cache/llama
