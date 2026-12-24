@@ -1,0 +1,12 @@
+# OpenTofu / Terraform state & local overrides
+infra/tofu/.terraform/
+infra/tofu/.terraform.lock.hcl
+infra/tofu/*.tfstate
+infra/tofu/*.tfstate.*
+infra/tofu/terraform.tfvars
+infra/tofu/*.tfvars.json
+infra/tofu/tfplan
+
+# Local environment secrets
+.env
+*.pem

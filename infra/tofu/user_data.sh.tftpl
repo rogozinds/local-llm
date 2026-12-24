@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+exec > >(tee -a /var/log/qwen4-bootstrap.log) 2>&1
+echo "[qwen4-bootstrap] Starting setup at $(date -u +%FT%TZ)"
+
+# ── 1. Wait for and mount persistent EBS data volume at /data ────────────────
+VOL_ID_CLEAN="$(echo "${data_volume_id}" | tr -d '-')"
+BY_ID_PATH="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_$${VOL_ID_CLEAN}"
+
+echo "[qwen4-bootstrap] Waiting for EBS volume $${BY_ID_PATH}..."
+DATA_DEV=""
+for _ in $(seq 1 60); do
+  if [ -e "$${BY_ID_PATH}" ]; then
+    DATA_DEV="$(readlink -f "$${BY_ID_PATH}")"
+    break
+  fi
+  if [ -b /dev/xvdf ]; then
+    DATA_DEV="/dev/xvdf"
+    break
+  fi
+  sleep 2
+done
+
+if [ -z "$${DATA_DEV}" ]; then
+  echo "[qwen4-bootstrap] ERROR: Persistent EBS volume ${data_volume_id} did not attach in time."
+  exit 1
+fi
+
+if ! blkid "$${DATA_DEV}" >/dev/null 2>&1; then
+  echo "[qwen4-bootstrap] Formatting $${DATA_DEV} as ext4..."
+  mkfs.ext4 -L qwen4-data "$${DATA_DEV}"
+fi
+
+mkdir -p /data
+UUID="$(blkid -s UUID -o value "$${DATA_DEV}")"
+if ! grep -q "$${UUID}" /etc/fstab; then
+  echo "UUID=$${UUID} /data ext4 defaults,nofail 0 2" >> /etc/fstab
+fi
+mount -a
+mkdir -p /data/models /data/hf-cache /data/open-webui
+chmod -R 755 /data
+
+# ── 2. Ensure Docker, Compose plugin, and NVIDIA Container Toolkit ───────────
+if ! command -v docker >/dev/null 2>&1; then
+  apt-get update -y
+  apt-get install -y ca-certificates curl gnupg jq
+  curl -fsSL https://get.docker.com | sh
+fi
+
+if ! docker compose version >/dev/null 2>&1; then
+  apt-get update -y
+  apt-get install -y docker-compose-plugin jq
+fi
+
+if ! command -v nvidia-ctk >/dev/null 2>&1; then
+  curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
+    | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+  curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
+    | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' \
+    > /etc/apt/sources.list.d/nvidia-container-toolkit.list
+  apt-get update -y
+  apt-get install -y nvidia-container-toolkit
+fi
+
+nvidia-ctk runtime configure --runtime=docker
+systemctl enable --now docker
+systemctl restart docker
+
+# Ensure SSM Agent is running (Ubuntu snap or deb)
+systemctl enable --now amazon-ssm-agent 2>/dev/null || snap start amazon-ssm-agent 2>/dev/null || true
+
+# ── 3. Write /opt/qwen4 Docker Compose config & systemd unit ─────────────────
+mkdir -p /opt/qwen4
+
+cat > /opt/qwen4/.env <<EOF
+LLAMA_IMAGE=${llama_image}
+MODEL_HF_REPO=${model_hf_repo}
+MODEL_ALIAS=${model_alias}
+CONTEXT_SIZE=${context_size}
+PARALLEL_SLOTS=${parallel_slots}
+DATA_DIR=/data
+EOF
+
+cat > /opt/qwen4/docker-compose.yml <<'EOF'
+services:
+  llama-server:
+    image: $${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}
+    container_name: qwen4-llama-server
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      - HF_HOME=/cache/hf
+      - LLAMA_CACHE=/cache/llama
+    volumes:
+      - $${DATA_DIR:-/data}/models:/cache/llama
+      - $${DATA_DIR:-/data}/hf-cache:/cache/hf
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    command:
+      - -hf
+      - $${MODEL_HF_REPO:-unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS}
+      - --alias
+      - $${MODEL_ALIAS:-qwen4-35b}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --load-mode
+      - mmap
+      - --lazy-mode
+      - "on"
+      - -ot
+      - per_layer_token_embd=CPU
+      - --spec-type
+      - draft-mtp
+      - --spec-draft-n-max
+      - "2"
+      - --jinja
+      - --no-mmproj
+      - -fa
+      - "on"
+      - -ctk
+      - q8_0
+      - -ctv
+      - q8_0
+      - --kv-unified
+      - -c
+      - "$${CONTEXT_SIZE:-131072}"
+      - -np
+      - "$${PARALLEL_SLOTS:-1}"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 300s
+EOF
+
+cat > /etc/systemd/system/qwen4-llama.service <<'EOF'
+[Unit]
+Description=Qwen4 llama-server (Docker Compose)
+Requires=docker.service
+After=docker.service network-online.target local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/qwen4
+ExecStart=/usr/bin/docker compose up -d
+ExecStop=/usr/bin/docker compose down
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now qwen4-llama.service
+
+# ── 4. Optional Idle Auto-Shutdown Watchdog ──────────────────────────────────
+IDLE_MINS="${idle_shutdown_minutes}"
+if [ "$${IDLE_MINS}" -gt 0 ]; then
+  cat > /usr/local/bin/qwen4-idle-watchdog.sh <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+STAMP="/run/qwen4-last-active"
+NOW="\$(date +%s)"
+THRESHOLD="$((IDLE_MINS * 60))"
+
+if [ ! -f "\$STAMP" ]; then
+  echo "\$NOW" > "\$STAMP"
+  exit 0
+fi
+
+ACTIVE=0
+
+# 1. Active SSM port-forward/shell sessions or SSH logins count as active
+if pgrep -f "ssm-session-worker" >/dev/null 2>&1 || [ "\$(who | wc -l)" -gt 0 ]; then
+  ACTIVE=1
+fi
+
+# 2. If llama-server is still booting/downloading model, do not shut down
+if ! curl -sf http://127.0.0.1:8080/health >/dev/null 2>&1; then
+  ACTIVE=1
+else
+  # 3. Any slot actively processing inference counts as active
+  if curl -sf http://127.0.0.1:8080/slots 2>/dev/null | grep -q '"is_processing":true'; then
+    ACTIVE=1
+  fi
+fi
+
+if [ "\$ACTIVE" -eq 1 ]; then
+  echo "\$NOW" > "\$STAMP"
+  exit 0
+fi
+
+LAST="\$(cat "\$STAMP")"
+ELAPSED="\$((NOW - LAST))"
+if [ "\$ELAPSED" -ge "\$THRESHOLD" ]; then
+  logger -t qwen4-watchdog "Idle for \$${ELAPSED}s (>= \$${THRESHOLD}s). Stopping instance."
+  /sbin/shutdown -h now
+fi
+EOF
+  chmod +x /usr/local/bin/qwen4-idle-watchdog.sh
+
+  cat > /etc/systemd/system/qwen4-idle-watchdog.service <<'EOF'
+[Unit]
+Description=Check Qwen4 llama-server idle timeout
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/qwen4-idle-watchdog.sh
+EOF
+
+  cat > /etc/systemd/system/qwen4-idle-watchdog.timer <<'EOF'
+[Unit]
+Description=Run Qwen4 idle watchdog every 5 minutes
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now qwen4-idle-watchdog.timer
+fi
+
+echo "[qwen4-bootstrap] Finished at $(date -u +%FT%TZ)"

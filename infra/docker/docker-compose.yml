@@ -1,0 +1,92 @@
+# Standalone Docker Compose stack for running Qwen4-35B-A3B via llama-server (CUDA).
+# Used on the AWS EC2 GPU host (or any local Linux machine with NVIDIA Container Toolkit).
+#
+# Usage:
+#   docker compose up -d                 # Start llama-server only (127.0.0.1:8080)
+#   docker compose --profile webui up -d # Also start optional Open WebUI (127.0.0.1:3000)
+
+services:
+  llama-server:
+    image: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}
+    # Uncomment to build latest ggml-org/llama.cpp CUDA binary from source instead:
+    # build:
+    #   context: ./llama-server
+    #   args:
+    #     CUDA_ARCHITECTURES: "86;89;90"
+    container_name: qwen4-llama-server
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      - HF_HOME=/cache/hf
+      - LLAMA_CACHE=/cache/llama
+    volumes:
+      - ${DATA_DIR:-/data}/models:/cache/llama
+      - ${DATA_DIR:-/data}/hf-cache:/cache/hf
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    command:
+      - -hf
+      - ${MODEL_HF_REPO:-unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS}
+      - --alias
+      - ${MODEL_ALIAS:-qwen4-35b}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      # Engram / Per-Layer N-gram offloading (keeps ~20B table off GPU VRAM)
+      - --load-mode
+      - mmap
+      - --lazy-mode
+      - "on"
+      - -ot
+      - per_layer_token_embd=CPU
+      # Qwen4 native Multi-Token Prediction speculative decoding (+20-30% tok/s)
+      - --spec-type
+      - draft-mtp
+      - --spec-draft-n-max
+      - "2"
+      # Mandatory for agentic tool calling (Pi & OpenAI-compatible clients)
+      - --jinja
+      # Skip vision projector (mmproj-BF16) to save ~1.5 GiB VRAM on 24 GB GPUs
+      - --no-mmproj
+      - -fa
+      - "on"
+      # Q8_0 KV cache + unified pool so 64K+ context fits comfortably on L4 (23 GiB usable)
+      - -ctk
+      - q8_0
+      - -ctv
+      - q8_0
+      - --kv-unified
+      - -c
+      - "${CONTEXT_SIZE:-131072}"
+      - -np
+      - "${PARALLEL_SLOTS:-1}"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 300s
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: qwen4-open-webui
+    profiles: ["webui"]
+    restart: unless-stopped
+    depends_on:
+      llama-server:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3000:8080"
+    environment:
+      - OPENAI_API_BASE_URL=http://llama-server:8080/v1
+      - OPENAI_API_KEY=none
+      - WEBUI_AUTH=false
+    volumes:
+      - ${DATA_DIR:-/data}/open-webui:/app/backend/data

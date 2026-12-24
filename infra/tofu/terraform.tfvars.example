@@ -1,0 +1,27 @@
+# Copy to terraform.tfvars and adjust for your AWS account.
+
+aws_region  = "us-east-1" # or "eu-central-1", etc.
+aws_profile = ""          # optional AWS CLI/SSO profile name
+
+# Recommended: g6.2xlarge (1x L4 24GB VRAM, 32GB RAM, ~$0.98/hr On-Demand)
+# Alternatives: g5.2xlarge (1x A10G 24GB, faster memory bandwidth), g6e.xlarge (1x L40S 48GB)
+instance_type = "g6.2xlarge"
+use_spot      = false
+
+# Optional: pin an AZ if your default first AZ lacks g6 capacity
+# availability_zone = "us-east-1a"
+
+# Access: "ssm" needs zero open ports and no SSH key; "ssh" opens port 22 to ssh_allowed_cidr.
+access_mode      = "ssm"
+ssh_key_name     = ""
+ssh_allowed_cidr = ""
+
+# Model configuration
+llama_image    = "ghcr.io/ggml-org/llama.cpp:server-cuda"
+model_hf_repo  = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS"
+model_alias    = "qwen4-35b"
+context_size   = 131072
+parallel_slots = 1
+
+# Auto-stop instance after N minutes with no inference or active sessions (0 = disabled)
+idle_shutdown_minutes = 45
